@@ -3,6 +3,7 @@ import { type ValidatedRequest } from "../middleware/validation.js";
 import type { CreateResponseParams, McpServerParams, McpApprovalRequestParams } from "../schemas.js";
 import { generateUniqueId } from "../lib/generateUniqueId.js";
 import { OpenAI } from "openai";
+import type { Logger } from "pino";
 import type {
 	Response,
 	ResponseContentPartAddedEvent,
@@ -56,24 +57,25 @@ export const postCreateResponse = async (
 	req: ValidatedRequest<CreateResponseParams>,
 	res: ExpressResponse
 ): Promise<void> => {
+	const log: Logger = req.log;
 	// To avoid duplicated code, we run all requests as stream.
-	const events = runCreateResponseStream(req, res);
+	const events = runCreateResponseStream(req, res, log);
 
 	// Then we return in the correct format depending on the user 'stream' flag.
 	if (req.body.stream) {
 		res.setHeader("Content-Type", "text/event-stream");
 		res.setHeader("Connection", "keep-alive");
-		console.debug("Stream request");
+		log.debug("Processing streaming response");
 		for await (const event of events) {
-			console.debug(`Event #${event.sequence_number}: ${event.type}`);
+			log.debug({ event_type: event.type, seq: event.sequence_number }, "Stream event");
 			res.write(`data: ${JSON.stringify(event)}\n\n`);
 		}
 		res.end();
 	} else {
-		console.debug("Non-stream request");
+		log.debug("Processing non-streaming response");
 		for await (const event of events) {
 			if (event.type === "response.completed" || event.type === "response.failed") {
-				console.debug(event.type);
+				log.debug({ event_type: event.type }, "Response completed");
 				res.json(event.response);
 			}
 		}
@@ -88,7 +90,8 @@ export const postCreateResponse = async (
  */
 async function* runCreateResponseStream(
 	req: ValidatedRequest<CreateResponseParams>,
-	res: ExpressResponse
+	res: ExpressResponse,
+	log: Logger
 ): AsyncGenerator<PatchedResponseStreamEvent> {
 	let sequenceNumber = 0;
 	// Prepare response object that will be iteratively populated
@@ -134,12 +137,12 @@ async function* runCreateResponseStream(
 
 	// Any events (LLM call, MCP call, list tools, etc.)
 	try {
-		for await (const event of innerRunStream(req, res, responseObject)) {
+		for await (const event of innerRunStream(req, res, responseObject, log)) {
 			yield { ...event, sequence_number: sequenceNumber++ };
 		}
 	} catch (error) {
 		// Error event => stop
-		console.error("Error in stream:", error);
+		log.error({ err: error }, "Stream error");
 
 		const message =
 			typeof error === "object" &&
@@ -174,7 +177,8 @@ async function* runCreateResponseStream(
 async function* innerRunStream(
 	req: ValidatedRequest<CreateResponseParams>,
 	res: ExpressResponse,
-	responseObject: IncompleteResponse
+	responseObject: IncompleteResponse,
+	log: Logger
 ): AsyncGenerator<PatchedResponseStreamEvent> {
 	// Retrieve API key from headers
 	const apiKey = req.headers.authorization?.split(" ")[1];
@@ -221,14 +225,14 @@ async function* innerRunStream(
 						for (const item of req.body.input) {
 							if (item.type === "mcp_list_tools" && item.server_label === tool.server_label) {
 								mcpListTools = item;
-								console.debug(`Using MCP list tools from input for server '${tool.server_label}'`);
+								log.debug({ server_label: tool.server_label }, "Using MCP list tools from input");
 								break;
 							}
 						}
 					}
 					// Otherwise, list tools from MCP server
 					if (!mcpListTools) {
-						for await (const event of listMcpToolsStream(tool, responseObject)) {
+						for await (const event of listMcpToolsStream(tool, responseObject, log)) {
 							yield event;
 						}
 						mcpListTools = responseObject.output.at(-1) as ResponseOutputItem.McpListTools;
@@ -433,7 +437,8 @@ async function* innerRunStream(
 					approvalRequest,
 					mcpToolsMapping,
 					responseObject,
-					payload
+					payload,
+					log
 				)) {
 					yield event;
 				}
@@ -451,7 +456,7 @@ async function* innerRunStream(
 	do {
 		previousMessageCount = currentMessageCount;
 
-		for await (const event of handleOneTurnStream(apiKey, payload, responseObject, mcpToolsMapping, defaultHeaders)) {
+		for await (const event of handleOneTurnStream(apiKey, payload, responseObject, mcpToolsMapping, defaultHeaders, log)) {
 			yield event;
 		}
 
@@ -462,7 +467,8 @@ async function* innerRunStream(
 
 async function* listMcpToolsStream(
 	tool: McpServerParams,
-	responseObject: IncompleteResponse
+	responseObject: IncompleteResponse,
+	log: Logger
 ): AsyncGenerator<PatchedResponseStreamEvent> {
 	const outputObject: ResponseOutputItem.McpListTools = {
 		id: generateUniqueId("mcpl"),
@@ -487,7 +493,7 @@ async function* listMcpToolsStream(
 	};
 
 	try {
-		const mcp = await connectMcpServer(tool);
+		const mcp = await connectMcpServer(tool, log);
 		const mcpTools = await mcp.listTools();
 		yield {
 			type: "response.mcp_list_tools.completed",
@@ -509,7 +515,7 @@ async function* listMcpToolsStream(
 		};
 	} catch (error) {
 		const errorMessage = `Failed to list tools from MCP server '${tool.server_label}': ${error instanceof Error ? error.message : "Unknown error"}`;
-		console.error(errorMessage);
+		log.error({ err: error, server_label: tool.server_label }, "Failed to list MCP tools");
 		yield {
 			type: "response.mcp_list_tools.failed",
 			item_id: outputObject.id,
@@ -528,7 +534,8 @@ async function* handleOneTurnStream(
 	payload: ChatCompletionCreateParamsStreaming,
 	responseObject: IncompleteResponse,
 	mcpToolsMapping: Record<string, McpServerParams>,
-	defaultHeaders: Record<string, string>
+	defaultHeaders: Record<string, string>,
+	log: Logger
 ): AsyncGenerator<PatchedResponseStreamEvent> {
 	const client = new OpenAI({
 		baseURL: process.env.OPENAI_BASE_URL ?? "https://router.huggingface.co/v1",
@@ -566,14 +573,14 @@ async function* handleOneTurnStream(
 			// If start or end of reasoning, skip token and update the current text mode
 			if (reasoningText) {
 				if (currentTextMode === "text") {
-					for await (const event of closeLastOutputItem(responseObject, payload, mcpToolsMapping)) {
+					for await (const event of closeLastOutputItem(responseObject, payload, mcpToolsMapping, log)) {
 						yield event;
 					}
 				}
 				currentTextMode = "reasoning";
 			} else if (delta.content) {
 				if (currentTextMode === "reasoning") {
-					for await (const event of closeLastOutputItem(responseObject, payload, mcpToolsMapping)) {
+					for await (const event of closeLastOutputItem(responseObject, payload, mcpToolsMapping, log)) {
 						yield event;
 					}
 				}
@@ -695,7 +702,7 @@ async function* handleOneTurnStream(
 			}
 		} else if (delta.tool_calls && delta.tool_calls.length > 0) {
 			if (delta.tool_calls.length > 1) {
-				console.log("Multiple tool calls are not supported. Only the first one will be processed.");
+				log.warn("Multiple tool calls not supported, only the first will be processed");
 			}
 
 			let currentOutputItem = responseObject.output.at(-1);
@@ -775,7 +782,7 @@ async function* handleOneTurnStream(
 		}
 	}
 
-	for await (const event of closeLastOutputItem(responseObject, payload, mcpToolsMapping)) {
+	for await (const event of closeLastOutputItem(responseObject, payload, mcpToolsMapping, log)) {
 		yield event;
 	}
 }
@@ -789,7 +796,8 @@ async function* callApprovedMCPToolStream(
 	approvalRequest: McpApprovalRequestParams | undefined,
 	mcpToolsMapping: Record<string, McpServerParams>,
 	responseObject: IncompleteResponse,
-	payload: ChatCompletionCreateParamsStreaming
+	payload: ChatCompletionCreateParamsStreaming,
+	log: Logger
 ): AsyncGenerator<PatchedResponseStreamEvent> {
 	if (!approvalRequest) {
 		throw new Error(`MCP approval request '${approval_request_id}' not found`);
@@ -820,7 +828,7 @@ async function* callApprovedMCPToolStream(
 	};
 
 	const toolParams = mcpToolsMapping[approvalRequest.name];
-	const toolResult = await callMcpTool(toolParams, approvalRequest.name, approvalRequest.arguments);
+	const toolResult = await callMcpTool(toolParams, approvalRequest.name, approvalRequest.arguments, log);
 
 	if (toolResult.error) {
 		outputObject.error = toolResult.error;
@@ -888,7 +896,8 @@ function requiresApproval(toolName: string, mcpToolsMapping: Record<string, McpS
 async function* closeLastOutputItem(
 	responseObject: IncompleteResponse,
 	payload: ChatCompletionCreateParamsStreaming,
-	mcpToolsMapping: Record<string, McpServerParams>
+	mcpToolsMapping: Record<string, McpServerParams>,
+	log: Logger
 ): AsyncGenerator<PatchedResponseStreamEvent> {
 	const lastOutputItem = responseObject.output.at(-1);
 	if (lastOutputItem) {
@@ -981,7 +990,7 @@ async function* closeLastOutputItem(
 
 			// Call MCP tool
 			const toolParams = mcpToolsMapping[lastOutputItem.name];
-			const toolResult = await callMcpTool(toolParams, lastOutputItem.name, lastOutputItem.arguments);
+			const toolResult = await callMcpTool(toolParams, lastOutputItem.name, lastOutputItem.arguments, log);
 			if (toolResult.error) {
 				lastOutputItem.error = toolResult.error;
 				yield {
